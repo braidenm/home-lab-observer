@@ -73,7 +73,9 @@ jobs:
           path: dist/release/
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          # Only native-smoke in this same run reads it. The account's shared 0.5 GB
+          # Actions/Packages storage filled on 2026-12-05 (three 36 MB previews), so keep one day.
+          retention-days: 1
 
   native-smoke:
     needs: cross-build
