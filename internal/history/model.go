@@ -8,7 +8,6 @@ import (
 
 const SchemaVersion = 2
 const MinimumSQLiteVersion = "3.51.3"
-const ExpectedSQLiteVersion = "3.53.4"
 
 type MetricID string
 

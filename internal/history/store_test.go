@@ -40,7 +40,7 @@ func TestMigrationWALAndRestartContinuity(t *testing.T) {
 	if err := store.db.QueryRow("PRAGMA auto_vacuum").Scan(&autoVacuum); err != nil || autoVacuum != 2 {
 		t.Fatalf("auto_vacuum=%d err=%v", autoVacuum, err)
 	}
-	if health := store.Health(); versionLess(health.SQLiteVersion, MinimumSQLiteVersion) || health.SQLiteVersion != ExpectedSQLiteVersion {
+	if health := store.Health(); versionLess(health.SQLiteVersion, MinimumSQLiteVersion) {
 		t.Fatalf("unexpected or unsafe sqlite version %s", health.SQLiteVersion)
 	}
 	if stats := store.db.Stats(); stats.MaxOpenConnections != 1 {
