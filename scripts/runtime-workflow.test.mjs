@@ -3,6 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { lanes, partition, storagePackages } from "./runtime-race-lane.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const linux = "runner.os == 'Linux'";
@@ -18,6 +19,16 @@ function goSetupBlocks(workflow) {
   return blocks;
 }
 
+function matrixEntries(workflow) {
+  const include = workflow.match(/^        include:\r?\n((?: {10}[- ] .+\r?\n)+)/mu);
+  assert(include, "native-test matrix uses an explicit include list");
+  return include[1].split(/\r?\n(?= {10}- )/u).map((entry) => {
+    const os = entry.match(/os: (\S+)/u)?.[1];
+    const lane = entry.match(/lane: (\S+)/u)?.[1];
+    return lane ? `${os} ${lane}` : os;
+  });
+}
+
 function isWorkflow(name) {
   return /\.ya?ml$/u.test(name);
 }
@@ -28,7 +39,7 @@ function cacheFiles(block) {
 }
 
 function checkRuntimeCache(block) {
-  assert.match(block, /^ {10}cache: true$/mu);
+  assert.match(block, /^ {10}cache: \$\{\{ matrix\.lane == '' \}\}$/mu);
   assert.deepEqual(cacheFiles(block), runtimeCacheFiles);
 }
 
@@ -54,14 +65,16 @@ async function goSources(directory) {
   return names;
 }
 
+const checks = "runner.os != 'Linux' || matrix.lane == 'checks'";
+const raceLane = "startsWith(matrix.lane, 'race-')";
+
 test("runtime runs every Linux package once under race and preserves platform stress", async () => {
   const workflow = await readFile(path.join(root, ".github/workflows/runtime.yml"), "utf8");
   const selected = steps(workflow);
   const expected = new Map([
     ["go test ./...", other],
-    ["go test -race ./...", linux],
     [`go test ${stress}`, other],
-    [`go test -race ${stress}`, linux],
+    [`go test -race ${stress}`, "matrix.lane == 'race-internal'"],
   ]);
   assert.equal((workflow.match(/\bgo test\b/gu) ?? []).length, expected.size);
   for (const [command, condition] of expected) {
@@ -69,13 +82,18 @@ test("runtime runs every Linux package once under race and preserves platform st
     assert.equal(matches.length, 1, `exactly one bounded test command: ${command}`);
     assert.equal(matches[0].condition, condition, `platform selection: ${command}`);
   }
+  const race = selected.filter((step) => step.run === "node scripts/runtime-race-lane.mjs ${{ matrix.lane }}");
+  assert.equal(race.length, 1, "Linux race detection runs through the partitioning lane script");
+  assert.equal(race[0].condition, raceLane);
   const guard = selected.filter((step) => step.run === "node --test scripts/runtime-workflow.test.mjs");
   assert.equal(guard.length, 1, "the cheap workflow contract must run in this job");
   assert.equal(guard[0].condition, undefined);
   assert.match(workflow, /^  native-test:$/mu);
-  assert.match(workflow, /^        os: \[ubuntu-latest, windows-latest, macos-latest\]$/mu);
+  assert.deepEqual(matrixEntries(workflow), [
+    ...lanes.map((lane) => `ubuntu-latest ${lane}`), "ubuntu-latest checks", "windows-latest", "macos-latest",
+  ]);
   assert.match(workflow, /^    runs-on: \$\{\{ matrix\.os \}\}$/mu);
-  assert.match(workflow, /^    timeout-minutes: 8$/mu);
+  assert.equal((workflow.match(/^    timeout-minutes: 8$/gmu) ?? []).length, 1);
   for (const command of [
     "go vet ./...",
     "node scripts/validate-runtime-snapshot.mjs",
@@ -86,8 +104,35 @@ test("runtime runs every Linux package once under race and preserves platform st
   ]) {
     const matches = selected.filter((step) => step.run === command);
     assert.equal(matches.length, 1, `retained runtime gate: ${command}`);
-    assert.equal(matches[0].condition, command.endsWith("smoke-docker-service.mjs") ? linux : undefined);
+    assert.equal(matches[0].condition, command.endsWith("smoke-docker-service.mjs") ? "matrix.lane == 'checks'" : checks);
   }
+});
+
+test("the required Linux check name aggregates every native-test entry", async () => {
+  const workflow = await readFile(path.join(root, ".github/workflows/runtime.yml"), "utf8");
+  const job = workflow.slice(workflow.indexOf("\n  native-test-linux:\n"));
+  assert.match(job, /^    name: native-test \(ubuntu-latest\)$/mu);
+  assert.match(job, /^    needs: native-test$/mu);
+  assert.match(job, /^    if: always\(\)$/mu);
+  assert.match(job, /^          RESULT: \$\{\{ needs\.native-test\.result \}\}$/mu);
+  assert.match(job, /^        run: test "\$RESULT" = success$/mu);
+});
+
+test("race lanes partition every package exactly once", () => {
+  const module = "example.test/m";
+  const packages = ["cmd/a", "cmd/b", "internal/x", "internal/uploadledger", "internal/history", "internal/historyx",
+    "scripts/fixtures/f", "packaging/p"].map((name) => `${module}/${name}`);
+  const result = partition(module, packages);
+  assert.deepEqual(Object.keys(result), lanes);
+  assert.deepEqual(Object.values(result).flat().sort(), [...packages].sort());
+  assert.deepEqual(result["race-storage"], storagePackages.map((name) => `${module}/${name}`));
+  assert.deepEqual(result["race-internal"], [`${module}/internal/x`, `${module}/internal/historyx`]);
+  assert.throws(() => partition(module, [...packages, packages[0]]), /duplicate/u);
+  assert.throws(() => partition(module, packages.filter((name) => !name.endsWith("/history"))), /storage lane/u);
+  assert.throws(() => partition(module, packages.filter((name) => !name.includes("/cmd/") && !name.includes("/scripts/")
+    && !name.includes("/packaging/"))), /no packages: race-cmd/u);
+  assert.throws(() => partition(module, [...packages, "other.test/x"]), /outside module/u);
+  assert.throws(() => partition(module, [...packages, module]), /outside module/u);
 });
 
 test("race build-constraint detection covers modern and legacy exclusions", () => {
@@ -117,8 +162,30 @@ test("runtime owns an exact module, checksum and build-plan cache key", async ()
   checkRuntimeCache(blocks[0]);
 });
 
+const laneCacheKey = "go-runtime-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-go${{ steps.go.outputs.go-version }}-";
+
+function checkLaneCache(workflow) {
+  const step = workflow.slice(workflow.indexOf("      - name: Restore and save this Linux lane's Go caches"));
+  assert.match(step, /^        if: matrix\.lane != ''$/mu);
+  assert.match(step, /^        uses: actions\/cache@[a-f0-9]{40} # v\S+$/mu);
+  assert.ok(step.includes("          path: |\n            ~/go/pkg/mod\n            ~/.cache/go-build\n"), "lane cache paths");
+  assert.ok(step.includes(`          key: ${laneCacheKey}\${{ hashFiles('go.mod', 'go.sum', '.github/workflows/runtime.yml') }}\n`),
+    "lane cache key binds lane, toolchain and runtime's three cache inputs");
+  assert.ok(step.includes(`          restore-keys: |\n            ${laneCacheKey}\n`), "lane cache falls back within its own lane");
+  assert.match(workflow, /^        id: go$/mu);
+}
+
+test("each Linux lane owns a distinct, lane-scoped Go cache", async () => {
+  const workflow = await readFile(path.join(root, ".github/workflows/runtime.yml"), "utf8");
+  checkLaneCache(workflow);
+  assert.equal((workflow.match(/uses: actions\/cache@/gu) ?? []).length, 1);
+  for (const [from, to] of [["${{ matrix.lane }}-go", "go"], ["matrix.lane != ''", "always()"],
+    ["~/.cache/go-build\n", ""], ["'.github/workflows/runtime.yml'", "'go.work'"]])
+    assert.throws(() => checkLaneCache(workflow.replace(from, to)));
+});
+
 test("runtime cache refuses missing, extra, duplicate and wrong input files", () => {
-  const block = "      - uses: actions/setup-go@" + "a".repeat(40) + "\n        with:\n          cache: true\n";
+  const block = "      - uses: actions/setup-go@" + "a".repeat(40) + "\n        with:\n          cache: ${{ matrix.lane == '' }}\n";
   const configured = (files) => block + "          cache-dependency-path: |\n" + files.map((name) => `            ${name}\n`).join("");
   checkRuntimeCache(configured(runtimeCacheFiles));
   assert.throws(() => checkRuntimeCache(block));
@@ -127,7 +194,7 @@ test("runtime cache refuses missing, extra, duplicate and wrong input files", ()
     [...runtimeCacheFiles, "**/*.go"], [...runtimeCacheFiles, "go.sum"],
     ["go.mod", "go.sum", ".github/workflows/dashboard.yml"],
   ]) assert.throws(() => checkRuntimeCache(configured(files)));
-  assert.throws(() => checkRuntimeCache(configured(runtimeCacheFiles).replace("cache: true", "cache: false")));
+  assert.throws(() => checkRuntimeCache(configured(runtimeCacheFiles).replace("cache: ${{ matrix.lane == '' }}", "cache: true")));
 });
 
 test("other Go workflows do not claim runtime's cache salt", async () => {

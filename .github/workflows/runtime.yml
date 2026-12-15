@@ -17,19 +17,43 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Linux race detection is split into lanes that run in parallel; scripts/runtime-race-lane.mjs partitions
+        # `go list ./...` so every package still runs under -race exactly once. The checks lane keeps vet, schema and
+        # smoke gates off the race critical path. The native-test (ubuntu-latest) job below aggregates the lanes.
+        include:
+          - os: ubuntu-latest
+            lane: race-storage
+          - os: ubuntu-latest
+            lane: race-internal
+          - os: ubuntu-latest
+            lane: race-cmd
+          - os: ubuntu-latest
+            lane: checks
+          - os: windows-latest
+          - os: macos-latest
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        id: go
         with:
           go-version-file: go.mod
-          cache: true
+          cache: ${{ matrix.lane == '' }}
           cache-dependency-path: |
             go.mod
             go.sum
             .github/workflows/runtime.yml
+      - name: Restore and save this Linux lane's Go caches
+        if: matrix.lane != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-runtime-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-go${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum', '.github/workflows/runtime.yml') }}
+          restore-keys: |
+            go-runtime-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-go${{ steps.go.outputs.go-version }}-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -42,21 +66,40 @@ jobs:
       - name: Stress bounded handoff publication races
         if: runner.os != 'Linux'
         run: go test ./internal/handoff -run TestConcurrentReaderNeverReturnsPartialDocument -count=25
-      - name: Run race detector
-        if: runner.os == 'Linux'
-        run: go test -race ./...
+      - name: Run race detector lane
+        if: startsWith(matrix.lane, 'race-')
+        run: node scripts/runtime-race-lane.mjs ${{ matrix.lane }}
       - name: Stress bounded handoff publication with race detection
-        if: runner.os == 'Linux'
+        if: matrix.lane == 'race-internal'
         run: go test -race ./internal/handoff -run TestConcurrentReaderNeverReturnsPartialDocument -count=25
       - run: go vet ./...
+        if: runner.os != 'Linux' || matrix.lane == 'checks'
       - name: Validate real native snapshot against JSON Schema
+        if: runner.os != 'Linux' || matrix.lane == 'checks'
         run: node scripts/validate-runtime-snapshot.mjs
       - name: Validate degraded and selected API response schemas
+        if: runner.os != 'Linux' || matrix.lane == 'checks'
         run: node scripts/validate-localapi-scenarios.mjs
       - name: Smoke-test the actual local service and history
+        if: runner.os != 'Linux' || matrix.lane == 'checks'
         run: node scripts/smoke-local-service.mjs
       - name: Verify private graceful background shutdown and bounded diagnostics without startup registration
+        if: runner.os != 'Linux' || matrix.lane == 'checks'
         run: node scripts/smoke-background-runtime.mjs
       - name: Verify read-only observations against a real isolated Docker workload
-        if: runner.os == 'Linux'
+        if: matrix.lane == 'checks'
         run: node scripts/smoke-docker-service.mjs
+
+  native-test-linux:
+    # Keeps the required check name stable: it passes only when every native-test entry, including all Linux lanes,
+    # succeeded.
+    name: native-test (ubuntu-latest)
+    needs: native-test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every native-test lane to succeed
+        env:
+          RESULT: ${{ needs.native-test.result }}
+        run: test "$RESULT" = success

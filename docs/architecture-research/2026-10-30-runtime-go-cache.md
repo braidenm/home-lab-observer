@@ -53,3 +53,22 @@ Fresh exact-head CI must pass before merge. A first successful cold run must pop
 later restore/save messages and durations through approved CI diagnostics. Salt isolation does not promise the first
 run becomes faster or that caches are a correctness dependency. No public Docker release or packaged VM acceptance is
 established by this CI adjustment.
+
+## 2026-12-14 addendum: parallel Linux race lanes
+
+The single Linux `native-test` job grew to 6-8 minutes against its eight-minute cap (PR 196 was cancelled at
+8m11s). Most of that was one `go test -race ./...` step: a cold race build of every package, then
+`internal/uploadledger` (125-185s) and `internal/history` (98-147s) running serially at the end. The setup-go
+cache reported `Cache is not found` on every sampled run, because its exact key changes whenever `go.mod`, `go.sum`,
+the Go version or this workflow changes.
+
+Linux now runs four matrix lanes in parallel: `race-storage` (the two SQLite storage packages), `race-internal` (every
+other `internal/` package plus the race handoff stress), `race-cmd` (everything else) and `checks` (vet, schemas and
+smokes). `scripts/runtime-race-lane.mjs` partitions `go list ./...` so every package still runs under `-race` exactly
+once, and fails if a storage package disappears or a lane goes empty. The `native-test (ubuntu-latest)` required check
+is now an aggregating job that passes only when every `native-test` entry succeeded.
+
+Parallel lanes need distinct cache keys, which setup-go cannot express, so this supersedes the "no other cache
+action" rule above for Linux only. Each Linux lane uses `actions/cache` keyed by lane, Go version and the same three
+runtime inputs, with a lane-scoped restore prefix so a `go.sum` or workflow change still restores a warm, content
+addressed `GOCACHE`. Windows and macOS keep setup-go's exact three-file key unchanged.
